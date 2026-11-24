@@ -179,6 +179,12 @@ class TaskConfig:
     # Reward weights (see QuadcopterWaypointEnv._compute_reward for meaning)
     w_proximity: float = 1.0
     proximity_scale: float = 1.0           # [m] length scale of exp(-d / scale)
+    # Second, sharp kernel for *terminal precision*. The coarse kernel above
+    # is almost flat near the target (20 cm -> 0 cm only gains 0.18), so the
+    # agent has no reason to correct small errors. This one gains 0.86 over
+    # the same distance. Set w_precision = 0 to disable.
+    w_precision: float = 1.0
+    precision_scale: float = 0.1           # [m]
     w_progress: float = 10.0
     w_waypoint_bonus: float = 10.0
     w_tilt: float = 0.2
@@ -566,7 +572,12 @@ class QuadcopterWaypointEnv(gym.Env):
         Dense reward = sum of the following terms (all per control step):
 
         proximity  = +w * exp(-d / scale)          in (0, w]
-            Always POSITIVE. This is deliberate: if every step gave a
+        precision  = +w * exp(-d / 0.1 m)          in (0, w]
+            Two kernels = gradient at two length scales. A single wide kernel
+            guides the drone from far away but is ~flat within a few cm; a
+            single narrow kernel is sharp up close but ~0 (no signal) when
+            far away. Summing them gives a useful slope everywhere.
+            Both are always POSITIVE. This is deliberate: if every step gave a
             negative reward (e.g. -d), then ending the episode early by
             crashing would *increase* the return, and PPO will happily learn
             to suicide. A positive per-step baseline makes "staying alive and
@@ -602,6 +613,7 @@ class QuadcopterWaypointEnv(gym.Env):
 
         c = {
             "proximity": t.w_proximity * float(np.exp(-dist / t.proximity_scale)),
+            "precision": t.w_precision * float(np.exp(-dist / t.precision_scale)),
             "progress": t.w_progress * (self.prev_dist - dist),
             "waypoint": t.w_waypoint_bonus if reached else 0.0,
             "tilt": -t.w_tilt * (1.0 - R[2, 2]),

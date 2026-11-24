@@ -32,7 +32,7 @@ from stable_baselines3.common.callbacks import (
 from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNormalize
 
-from env import QuadcopterWaypointEnv
+from env import QuadcopterWaypointEnv, TaskConfig
 
 
 class RewardComponentLogger(BaseCallback):
@@ -72,15 +72,6 @@ class RewardComponentLogger(BaseCallback):
         return True
 
 
-def make_env_fn(seed: int):
-    # Return a *factory*: each subprocess must build its own env (PyBullet
-    # clients can't be pickled across processes).
-    def _init():
-        return QuadcopterWaypointEnv()
-
-    return _init
-
-
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--timesteps", type=float, default=2e6)
@@ -93,6 +84,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ckpt-freq", type=int, default=100_000, help="in total env steps")
     ap.add_argument("--n-eval-episodes", type=int, default=10)
     ap.add_argument("--device", type=str, default="auto")
+    ap.add_argument(
+        "--w-precision", type=float, default=TaskConfig.w_precision,
+        help="weight of the sharp (10 cm) proximity kernel; 0 disables it",
+    )
     return ap.parse_args()
 
 
@@ -106,10 +101,13 @@ def main() -> None:
     # Environments
     # ------------------------------------------------------------------ #
     vec_cls = SubprocVecEnv if args.subproc else DummyVecEnv
+    # Task (reward) config shared by the train and eval envs.
+    env_kwargs = dict(task=TaskConfig(w_precision=args.w_precision))
     # make_vec_env wraps each env in a Monitor, which records episode
     # return/length -> shows up in TensorBoard as rollout/ep_rew_mean.
     train_env = make_vec_env(
-        QuadcopterWaypointEnv, n_envs=args.n_envs, seed=args.seed, vec_env_cls=vec_cls
+        QuadcopterWaypointEnv, n_envs=args.n_envs, seed=args.seed, vec_env_cls=vec_cls,
+        env_kwargs=env_kwargs,
     )
     # VecNormalize keeps running mean/std of observations (and returns) and
     # standardizes them. Our raw obs mix meters, m/s, unit quaternions and
@@ -122,7 +120,9 @@ def main() -> None:
     # Separate eval env: same normalization *wrapper* but frozen stats
     # (training=False) and raw rewards (so eval numbers are interpretable).
     # EvalCallback copies the training stats into it before every eval.
-    eval_env = make_vec_env(QuadcopterWaypointEnv, n_envs=1, seed=args.seed + 10_000)
+    eval_env = make_vec_env(
+        QuadcopterWaypointEnv, n_envs=1, seed=args.seed + 10_000, env_kwargs=env_kwargs
+    )
     eval_env = VecNormalize(eval_env, norm_obs=True, norm_reward=False, clip_obs=10.0, training=False)
 
     # ------------------------------------------------------------------ #
