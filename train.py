@@ -72,6 +72,29 @@ class RewardComponentLogger(BaseCallback):
         return True
 
 
+class SaveVecNormalizeOnBest(BaseCallback):
+    """
+    Called by EvalCallback each time a new best model is saved. Writes the
+    *current* VecNormalize statistics next to best_model.zip.
+
+    Why: the policy network only makes sense together with the obs
+    normalization it was trained with. If we only saved the stats at the
+    end of training, best_model.zip would be paired with stats from a later
+    point in training (they keep drifting), or with none at all if the run
+    is killed.
+    """
+
+    def __init__(self, save_path: Path):
+        super().__init__()
+        self.save_path = save_path
+
+    def _on_step(self) -> bool:
+        vec_norm = self.model.get_vec_normalize_env()
+        if vec_norm is not None:
+            vec_norm.save(str(self.save_path))
+        return True
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--timesteps", type=float, default=2e6)
@@ -85,6 +108,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--n-eval-episodes", type=int, default=10)
     ap.add_argument("--device", type=str, default="auto")
     ap.add_argument(
+        "--torch-threads", type=int, default=1,
+        help="CPU threads for PyTorch. Small MLPs are fastest with 1; the default "
+        "(all cores) badly oversubscribes the CPU when running several trainings",
+    )
+    ap.add_argument(
         "--w-precision", type=float, default=TaskConfig.w_precision,
         help="weight of the sharp (10 cm) proximity kernel; 0 disables it",
     )
@@ -93,6 +121,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    torch.set_num_threads(args.torch_threads)
     run_name = args.run_name or f"ppo_quad_{time.strftime('%Y%m%d-%H%M%S')}"
     run_dir = Path(args.logdir) / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -179,6 +208,7 @@ def main() -> None:
         best_model_save_path=str(run_dir / "best_model"),
         log_path=str(run_dir / "eval"),
         deterministic=True,  # evaluate the mean action, no exploration noise
+        callback_on_new_best=SaveVecNormalizeOnBest(run_dir / "best_model" / "vecnormalize.pkl"),
     )
     callbacks = CallbackList([checkpoint_cb, eval_cb, RewardComponentLogger()])
 

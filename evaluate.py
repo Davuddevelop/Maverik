@@ -70,9 +70,15 @@ def eval_policy(run_dir: Path, model_file: str, n_episodes: int, seconds: float,
     # The policy was trained on normalized observations -> we MUST apply the
     # exact same normalization stats, frozen. Forgetting this is the #1
     # reason "my trained policy flies terribly at test time".
-    venv = VecNormalize.load(str(run_dir / "vecnormalize.pkl"), venv)
+    # Prefer stats saved next to the model (best_model/vecnormalize.pkl),
+    # fall back to the run-level stats saved at the end of training.
+    model_path = run_dir / model_file
+    stats = model_path.parent / "vecnormalize.pkl"
+    if not stats.exists():
+        stats = run_dir / "vecnormalize.pkl"
+    venv = VecNormalize.load(str(stats), venv)
     venv.training, venv.norm_reward = False, False
-    model = PPO.load(str(run_dir / model_file), device="cpu")
+    model = PPO.load(str(model_path), device="cpu")
 
     results = []
     venv.seed(seed)
