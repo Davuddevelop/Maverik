@@ -182,8 +182,12 @@ class TaskConfig:
     # Second, sharp kernel for *terminal precision*. The coarse kernel above
     # is almost flat near the target (20 cm -> 0 cm only gains 0.18), so the
     # agent has no reason to correct small errors. This one gains 0.86 over
-    # the same distance. Set w_precision = 0 to disable.
-    w_precision: float = 1.0
+    # the same distance.
+    # EXPERIMENT RESULT (500k steps, same seed): did NOT improve terminal
+    # precision (median hold error 19 cm without vs 24 cm with). The error is
+    # a steady-state bias of the memoryless policy, not a missing incentive --
+    # see evaluate.py. Disabled by default; kept as a knob.
+    w_precision: float = 0.0
     precision_scale: float = 0.1           # [m]
     w_progress: float = 10.0
     w_waypoint_bonus: float = 10.0
