@@ -8,13 +8,13 @@ import numpy as np
 import pytest
 from gymnasium.utils.env_checker import check_env
 
-from env import QuadcopterWaypointEnv, QuadParams, mixer_matrix
+from env import QuadcopterEnv, QuadcopterWaypointEnv, QuadParams, mixer_matrix
 from pid_controller import CascadedPIDController, run_pid_episode
 
 
 @pytest.fixture
 def env():
-    e = QuadcopterWaypointEnv()
+    e = QuadcopterEnv()
     yield e
     e.close()  # always release the PyBullet client, even if the test fails
 

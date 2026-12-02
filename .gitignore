@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 runs/
 .pytest_cache/
+.venv/
+# model weights (downloaded on first run)
+*.pt

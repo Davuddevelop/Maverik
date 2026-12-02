@@ -648,5 +648,8 @@ class QuadcopterWaypointEnv(gym.Env):
             )
 
 
+# Short alias used across the project (V0 spec name).
+QuadcopterEnv = QuadcopterWaypointEnv
+
 # Optional: register with Gymnasium so `gym.make("QuadWaypoint-v0")` works.
 gym.register(id="QuadWaypoint-v0", entry_point=f"{__name__}:QuadcopterWaypointEnv")
