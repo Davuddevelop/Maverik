@@ -18,6 +18,9 @@ Usage:
     python vision_tracker.py --classes person --hfov 78 --show
     python vision_tracker.py --source rtsp://<camera-ip>/stream
 
+As a library, VisionThread + SharedDetection run the detector in the
+background and publish the latest measurement for visual_servo.py.
+
 Image coordinate convention (OpenCV): origin at the TOP-LEFT pixel,
 +x to the right, +y DOWN. So:
     dx > 0  -> target is right of center  -> yaw right to center it
@@ -29,8 +32,10 @@ this into a controller -- be deliberate about it there.
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import sys
+import threading
 import time
 from dataclasses import dataclass
 
@@ -128,6 +133,12 @@ class ObjectDetector:
             raise ValueError(f"Unknown class(es) {unknown}. Valid: {sorted(name_to_id)}")
         self.class_ids = [name_to_id[c] for c in class_names]
 
+        # Warm-up: the FIRST inference is slow (layer fusing, memory
+        # allocation, kernel selection) and mostly Python, so it holds the
+        # GIL for seconds. Do it now, before any real-time thread starts --
+        # measured: without this, the 48 Hz control loop stalled for 400+ ms.
+        self.model.predict(np.zeros((imgsz, imgsz, 3), dtype=np.uint8), imgsz=imgsz, verbose=False)
+
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
         result = self.model.predict(
             frame_bgr, classes=self.class_ids, conf=self.conf, imgsz=self.imgsz, verbose=False
@@ -152,6 +163,107 @@ def select_target(detections: list[Detection]) -> Detection | None:
     stay locked on the same object.
     """
     return max(detections, key=lambda d: d.confidence, default=None)
+
+
+# ---------------------------------------------------------------------------
+# Threaded vision (producer side of visual_servo.py)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class VisionMeasurement:
+    """
+    One detection, as published to the control thread.
+
+    Frozen (immutable) on purpose: the control thread receives a reference
+    to the same object the vision thread created. If it were mutable, the
+    vision thread could change it while the controller is halfway through
+    reading it.
+    """
+
+    timestamp: float    # time.monotonic() at frame CAPTURE (not after inference)
+    error_x: float      # (cx - W/2) / (W/2), in [-1, 1]; + = target right of center
+    confidence: float
+    class_name: str
+
+
+class SharedDetection:
+    """
+    Thread-safe "latest value" slot: the vision thread overwrites it, the
+    control thread reads it. No queue on purpose -- the controller only ever
+    wants the NEWEST measurement; a backlog of old ones would be useless.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._latest: VisionMeasurement | None = None
+
+    def update(self, m: VisionMeasurement) -> None:
+        with self._lock:
+            self._latest = m
+
+    def get(self) -> VisionMeasurement | None:
+        with self._lock:
+            return self._latest
+
+
+class VisionThread(threading.Thread):
+    """
+    Reads frames, runs YOLO, publishes VisionMeasurement on every detection.
+
+    Runs as fast as the model allows (~13 FPS on a CPU). It does NOT publish
+    "no detection" messages: the control thread infers target loss from how
+    OLD the latest measurement is. Nice side effect: if this thread dies or
+    the camera unplugs, measurements simply go stale and the controller
+    falls through SEARCHING -> FAILSAFE without any special handling.
+    """
+
+    def __init__(self, source, detector: ObjectDetector, shared: SharedDetection,
+                 stop_event: threading.Event, hfov_deg: float = 80.0):
+        super().__init__(name="VisionThread", daemon=True)
+        self.source = source
+        self.detector = detector
+        self.shared = shared
+        self.stop_event = stop_event
+        self.hfov_deg = hfov_deg
+        self.fps = 0.0
+        self.log = logging.getLogger("vision")
+
+    def run(self) -> None:
+        import cv2
+
+        cap = cv2.VideoCapture(self.source)
+        if not cap.isOpened():
+            self.log.error("could not open video source %r", self.source)
+            return
+        # Webcams buffer several frames by default. With a 13 FPS consumer
+        # that means we'd process frames that are hundreds of ms old. A
+        # buffer of 1 keeps latency low (not every backend honors it).
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        t_prev = time.monotonic()
+        try:
+            while not self.stop_event.is_set():
+                ok, frame = cap.read()
+                # Stamp the measurement with CAPTURE time: the target was at
+                # this position when the frame was taken, not when YOLO
+                # finished ~75 ms later. The filter uses this to compensate
+                # for vision latency.
+                t_capture = time.monotonic()
+                if not ok:
+                    self.log.warning("video source ended or disconnected")
+                    break
+
+                target = select_target(self.detector.detect(frame))
+                if target is not None:
+                    h, w = frame.shape[:2]
+                    off = compute_offset(target.box_xyxy, w, h, self.hfov_deg)
+                    # off.nx is exactly (target_center_x - frame_center_x) / (frame_width / 2)
+                    self.shared.update(VisionMeasurement(t_capture, off.nx, target.confidence, target.class_name))
+
+                t_now = time.monotonic()
+                self.fps = 0.9 * self.fps + 0.1 / max(t_now - t_prev, 1e-6)
+                t_prev = t_now
+        finally:
+            cap.release()
 
 
 # ---------------------------------------------------------------------------
