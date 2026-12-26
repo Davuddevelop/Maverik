@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAVERIK // Ground Control</title>
+<style>
+  :root{
+    --bg:#0a0b0d; --panel:#101216; --panel2:#15181e; --line:#23272f;
+    --text:#e7e9ec; --muted:#8a919c; --faint:#565d68;
+    --track:#34d399; --coast:#fbbf24; --search:#60a5fa; --fail:#f87171;
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+    --sans:-apple-system,"Inter",system-ui,"Segoe UI",sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{
+    background:var(--bg);color:var(--text);font-family:var(--sans);
+    font-size:14px;line-height:1.4;overflow:hidden;
+    background-image:linear-gradient(var(--line) 1px,transparent 1px),
+                     linear-gradient(90deg,var(--line) 1px,transparent 1px);
+    background-size:48px 48px;background-position:center;
+  }
+  body::before{content:"";position:fixed;inset:0;background:radial-gradient(ellipse at 50% 0%,transparent 40%,var(--bg) 100%);pointer-events:none;z-index:0}
+  .app{position:relative;z-index:1;display:flex;flex-direction:column;height:100vh}
+  .micro{font-family:var(--mono);font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
+
+  /* top bar */
+  header{display:flex;align-items:center;gap:16px;padding:14px 22px;border-bottom:1px solid var(--line);background:rgba(10,11,13,.85);backdrop-filter:blur(6px)}
+  .brand{display:flex;align-items:center;gap:12px}
+  .logo{width:26px;height:26px;border:1.5px solid var(--text);position:relative;flex:none}
+  .logo::after{content:"";position:absolute;inset:6px;background:var(--track);clip-path:polygon(50% 0,100% 100%,0 100%)}
+  .wordmark{font-weight:700;letter-spacing:.32em;font-size:15px}
+  .sub{color:var(--faint);font-family:var(--mono);font-size:10px;letter-spacing:.16em}
+  .spacer{flex:1}
+  .pill{display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:11px;letter-spacing:.12em;padding:6px 12px;border:1px solid var(--line);border-radius:2px;color:var(--muted)}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--faint)}
+  .dot.ok{background:var(--track);box-shadow:0 0 8px var(--track)}
+  .dot.bad{background:var(--fail);box-shadow:0 0 8px var(--fail)}
+  #clock{font-family:var(--mono);font-size:12px;color:var(--muted);letter-spacing:.08em}
+  .override-btn{font-family:var(--mono);font-size:11px;letter-spacing:.14em;text-transform:uppercase;
+    padding:9px 16px;border:1px solid var(--fail);color:var(--fail);background:transparent;border-radius:2px;cursor:pointer;transition:.15s}
+  .override-btn:hover{background:rgba(248,113,113,.12)}
+  .override-btn.engaged{background:var(--fail);color:#0a0b0d;font-weight:700}
+
+  /* override banner */
+  #banner{display:none;padding:8px 22px;background:var(--fail);color:#0a0b0d;font-family:var(--mono);
+    font-size:11px;letter-spacing:.18em;text-transform:uppercase;font-weight:700;text-align:center}
+  #banner.on{display:block}
+
+  /* main grid */
+  main{flex:1;display:grid;grid-template-columns:1fr 360px;gap:1px;background:var(--line);min-height:0}
+  .col{background:var(--bg);display:flex;flex-direction:column;min-height:0}
+  .panel{background:var(--panel);border-bottom:1px solid var(--line);padding:16px 18px}
+  .panel h2{font-family:var(--mono);font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--muted);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}
+
+  /* video */
+  .video-wrap{flex:1;position:relative;background:#000;display:flex;align-items:center;justify-content:center;min-height:0;overflow:hidden}
+  .video-wrap img{width:100%;height:100%;object-fit:contain;display:block}
+  .video-head{position:absolute;top:0;left:0;right:0;display:flex;justify-content:space-between;padding:12px 16px;
+    background:linear-gradient(rgba(0,0,0,.7),transparent);font-family:var(--mono);font-size:10px;letter-spacing:.16em;text-transform:uppercase}
+  .live{display:flex;align-items:center;gap:7px;color:var(--track)}
+  .live .dot{animation:pulse 1.6s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+  .nosig{position:absolute;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;gap:10px;color:var(--faint);font-family:var(--mono);letter-spacing:.2em;font-size:12px}
+  .nosig.on{display:flex}
+  .video-foot{position:absolute;bottom:0;left:0;right:0;display:flex;justify-content:space-between;padding:12px 16px;
+    background:linear-gradient(transparent,rgba(0,0,0,.75));font-family:var(--mono);font-size:11px;letter-spacing:.1em}
+  #vstate{font-weight:700}
+
+  /* state machine */
+  .states{display:flex;flex-direction:column;gap:6px}
+  .state{display:flex;align-items:center;gap:12px;padding:9px 12px;border:1px solid var(--line);border-radius:2px;background:var(--panel2);opacity:.45;transition:.2s}
+  .state .bar{width:3px;height:18px;background:var(--faint);flex:none}
+  .state .name{font-family:var(--mono);font-size:12px;letter-spacing:.14em}
+  .state .desc{margin-left:auto;font-family:var(--mono);font-size:9px;color:var(--faint);letter-spacing:.08em}
+  .state.active{opacity:1;border-color:currentColor}
+  .state.active .bar{background:currentColor;box-shadow:0 0 8px currentColor}
+  .s-track{color:var(--track)} .s-coast{color:var(--coast)} .s-search{color:var(--search)} .s-fail{color:var(--fail)}
+
+  /* readouts */
+  .readouts{display:grid;grid-template-columns:1fr 1fr;gap:14px 18px}
+  .ro .k{font-family:var(--mono);font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin-bottom:4px}
+  .ro .v{font-family:var(--mono);font-size:22px;font-weight:600;letter-spacing:.02em}
+  .ro .u{font-size:11px;color:var(--muted);font-weight:400;margin-left:3px}
+
+  /* gauges */
+  .gauge{margin-bottom:16px}
+  .gauge:last-child{margin-bottom:0}
+  .gauge .label{display:flex;justify-content:space-between;font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin-bottom:7px}
+  .gauge .label b{color:var(--text);font-size:12px}
+  .track{position:relative;height:8px;background:var(--panel2);border:1px solid var(--line);border-radius:1px}
+  .track .zero{position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--faint)}
+  .track .fill{position:absolute;top:0;bottom:0;background:var(--track);transition:.1s linear}
+
+  footer{display:flex;align-items:center;gap:18px;padding:9px 22px;border-top:1px solid var(--line);background:var(--panel);font-family:var(--mono);font-size:10px;letter-spacing:.12em;color:var(--faint)}
+  #log{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  @media(max-width:900px){main{grid-template-columns:1fr}.col.right{display:none}}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="logo"></div>
+      <div>
+        <div class="wordmark">MAVERIK</div>
+        <div class="sub">GROUND CONTROL · VISUAL SERVO</div>
+      </div>
+    </div>
+    <div class="spacer"></div>
+    <div class="pill"><span class="dot" id="linkdot"></span><span id="linktext">CONNECTING</span></div>
+    <div id="clock">--:--:-- UTC</div>
+    <button class="override-btn" id="override">Engage Override</button>
+  </header>
+
+  <div id="banner">Override engaged · commands neutral · radio has authority</div>
+
+  <main>
+    <div class="col">
+      <div class="video-wrap">
+        <img id="video" src="/video.mjpg" alt="sensor feed">
+        <div class="nosig" id="nosig"><div>NO SIGNAL</div><div class="micro">sensor feed unavailable</div></div>
+        <div class="video-head">
+          <span>EO // PRIMARY SENSOR</span>
+          <span class="live"><span class="dot ok"></span>LIVE · <span id="vfps">--</span> FPS</span>
+        </div>
+        <div class="video-foot">
+          <span id="vstate" class="s-search">SEARCHING</span>
+          <span class="micro">TARGET AGE <span id="vage">--</span>s</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="col right">
+      <div class="panel">
+        <h2>State Machine <span class="micro" id="agelbl">AGE --s</span></h2>
+        <div class="states">
+          <div class="state s-track" data-s="TRACKING"><span class="bar"></span><span class="name">TRACKING</span><span class="desc">closed loop</span></div>
+          <div class="state s-coast" data-s="COASTING"><span class="bar"></span><span class="name">COASTING</span><span class="desc">predict &lt;0.5s</span></div>
+          <div class="state s-search" data-s="SEARCHING"><span class="bar"></span><span class="name">SEARCHING</span><span class="desc">yaw scan</span></div>
+          <div class="state s-fail" data-s="FAILSAFE"><span class="bar"></span><span class="name">FAILSAFE</span><span class="desc">neutral / manual</span></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Command Output</h2>
+        <div class="gauge">
+          <div class="label"><span>Yaw Rate</span><b><span id="yaw">0.0</span> °/s</b></div>
+          <div class="track"><div class="zero"></div><div class="fill" id="yawfill"></div></div>
+        </div>
+        <div class="gauge">
+          <div class="label"><span>Forward</span><b><span id="fwd">0.00</span> m/s</b></div>
+          <div class="track"><div class="zero"></div><div class="fill" id="fwdfill"></div></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Target Error</h2>
+        <div class="readouts">
+          <div class="ro"><div class="k">Error X</div><div class="v" id="ex">--</div></div>
+          <div class="ro"><div class="k">Error Y</div><div class="v" id="ey">--</div></div>
+        </div>
+      </div>
+
+      <div class="panel" style="flex:1">
+        <h2>System</h2>
+        <div class="readouts">
+          <div class="ro"><div class="k">Vision</div><div class="v" id="sfps">--<span class="u">fps</span></div></div>
+          <div class="ro"><div class="k">Control</div><div class="v" id="shz">--<span class="u">Hz</span></div></div>
+          <div class="ro"><div class="k">FC Link</div><div class="v" id="slink" style="font-size:15px">--</div></div>
+          <div class="ro"><div class="k">Override</div><div class="v" id="sovr" style="font-size:15px">OFF</div></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <span>MAVERIK GCS v0.1</span>
+    <span id="log">awaiting telemetry…</span>
+    <div class="spacer" style="flex:1"></div>
+    <span id="mode">DRY-RUN</span>
+  </footer>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const STATES=["TRACKING","COASTING","SEARCHING","FAILSAFE"];
+const SCOLOR={TRACKING:"var(--track)",COASTING:"var(--coast)",SEARCHING:"var(--search)",FAILSAFE:"var(--fail)"};
+let engaged=false, lastState=null, es=null;
+
+function fmt(v,d){return (v===null||v===undefined||isNaN(v))?"--":Number(v).toFixed(d);}
+function gauge(el,val,max){
+  const f=Math.max(-1,Math.min(1,val/max));
+  const w=Math.abs(f)*50;
+  el.style.width=w+"%";
+  el.style.left=f>=0?"50%":(50-w)+"%";
+  el.style.background=f>=0?"var(--track)":"var(--search)";
+}
+function setState(s){
+  document.querySelectorAll(".state").forEach(n=>n.classList.toggle("active",n.dataset.s===s));
+  const vs=$("vstate");vs.textContent=s;vs.style.color=SCOLOR[s]||"var(--text)";
+  if(s!==lastState){
+    $("log").textContent=new Date().toISOString().substr(11,8)+"  state → "+s;
+    lastState=s;
+  }
+}
+function update(t){
+  if(!t||!t.state)return;
+  setState(t.state);
+  $("yaw").textContent=fmt(t.yaw_rate_deg_s,1);
+  $("fwd").textContent=fmt(t.fwd_m_s,2);
+  gauge($("yawfill"),t.yaw_rate_deg_s||0,60);
+  gauge($("fwdfill"),t.fwd_m_s||0,0.5);
+  $("ex").textContent=fmt(t.error_x,3);
+  $("ey").textContent=fmt(t.error_y,3);
+  $("vfps").textContent=fmt(t.vision_fps,0);
+  $("sfps").innerHTML=fmt(t.vision_fps,0)+'<span class="u">fps</span>';
+  $("shz").innerHTML=fmt(t.ctrl_hz,1)+'<span class="u">Hz</span>';
+  const age=(typeof t.age==="number"&&isFinite(t.age))?t.age:null;
+  $("vage").textContent=fmt(age,2);
+  $("agelbl").textContent="AGE "+fmt(age,2)+"s";
+  $("slink").textContent=t.link_ok?"NOMINAL":"LOST";
+  $("slink").style.color=t.link_ok?"var(--track)":"var(--fail)";
+  engaged=!!t.override;
+  $("sovr").textContent=engaged?"ON":"OFF";
+  $("sovr").style.color=engaged?"var(--fail)":"var(--text)";
+  $("banner").classList.toggle("on",engaged);
+  const b=$("override");
+  b.classList.toggle("engaged",engaged);
+  b.textContent=engaged?"Release Override":"Engage Override";
+}
+function link(ok){
+  $("linkdot").className="dot "+(ok?"ok":"bad");
+  $("linktext").textContent=ok?"LINK NOMINAL":"LINK LOST";
+}
+function connect(){
+  es=new EventSource("/events");
+  es.onopen=()=>link(true);
+  es.onmessage=e=>{try{update(JSON.parse(e.data));link(true);}catch(_){}};
+  es.onerror=()=>{link(false);es.close();setTimeout(poll,1000);};
+}
+function poll(){
+  fetch("/api/state").then(r=>r.json()).then(t=>{update(t);link(true);setTimeout(poll,500);})
+    .catch(()=>{link(false);setTimeout(poll,1500);});
+}
+$("override").addEventListener("click",()=>{
+  fetch("/api/override",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({engaged:!engaged})}).catch(()=>{});
+});
+setInterval(()=>{$("clock").textContent=new Date().toISOString().substr(11,8)+" UTC";},1000);
+const vid=$("video");
+vid.addEventListener("error",()=>{$("nosig").classList.add("on");});
+vid.addEventListener("load",()=>{$("nosig").classList.remove("on");});
+connect();
+</script>
+</body>
+</html>

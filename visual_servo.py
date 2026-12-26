@@ -34,12 +34,14 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import struct
 import threading
 import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
+from telemetry import Telemetry
 from vision_tracker import SharedDetection, VisionMeasurement
 
 log = logging.getLogger("servo")
@@ -74,6 +76,18 @@ class ServoConfig:
     # If True, FAILSAFE is latched: a new detection does NOT resume tracking,
     # an operator must restart. False follows the time-based spec literally.
     failsafe_latch: bool = False
+
+    # Optional forward (pitch) channel. Yaw-only stays the default; enable for
+    # 2-D visual servoing (keep target centered horizontally AND vertically).
+    enable_forward: bool = False
+    kp_fwd: float = 0.8            # m/s per unit of normalized vertical error
+    max_fwd_m_s: float = 0.5
+    fwd_deadband: float = 0.05
+
+    # MSP RC output (Betaflight). AUX channels pass through to the radio.
+    msp_throttle_pwm: int = 1500   # bench default; tune per airframe before flight
+    msp_pwm_mid: int = 1500
+    msp_pwm_span: int = 400
 
     def __post_init__(self) -> None:
         if self.beta is None:
@@ -171,6 +185,8 @@ class ServoOutput:
     hover: bool                # True -> also command zero translational velocity (FAILSAFE)
     error_est: float | None    # filtered/predicted error_x (None if unknown)
     age: float                 # seconds since the last detection
+    fwd_m_s: float = 0.0       # commanded body-forward velocity (+ = forward)
+    error_y_est: float | None = None  # filtered/predicted error_y (None if unknown)
 
 
 def classify_age(age: float, cfg: ServoConfig) -> ServoState:
@@ -201,12 +217,14 @@ class ServoController:
     def __init__(self, cfg: ServoConfig, t_start: float):
         self.cfg = cfg
         self.filter = AlphaBetaFilter(cfg.alpha, cfg.beta)
+        self.filter_y = AlphaBetaFilter(cfg.alpha, cfg.beta)  # vertical channel
         # Before the first detection, measure age from startup, otherwise
         # age = infinity and we'd boot straight into FAILSAFE.
         self.t_start = t_start
         self.last_meas_t: float | None = None
         self.state = ServoState.SEARCHING
         self.last_track_cmd = 0.0
+        self.last_fwd_cmd = 0.0
         self.search_dir = 1.0    # +1 right, -1 left: side the target was last seen
         self._tan_half_fov = math.tan(math.radians(cfg.hfov_deg) / 2.0)
 
@@ -233,8 +251,10 @@ class ServoController:
                 # After losing the target, the old velocity estimate is
                 # meaningless; re-initialize instead of blending with it.
                 self.filter.reset(meas.error_x, meas.timestamp)
+                self.filter_y.reset(meas.error_y, meas.timestamp)
             else:
                 self.filter.update(meas.error_x, meas.timestamp)
+                self.filter_y.update(meas.error_y, meas.timestamp)
             self.last_meas_t = meas.timestamp
 
         # 2) Which state are we in?
@@ -253,6 +273,8 @@ class ServoController:
 
         # 3) Command for that state.
         error_est = None
+        error_y_est = None
+        fwd = 0.0
         hover = False
         if new_state is ServoState.TRACKING:
             # Predict where the target is NOW (between camera frames), clip to
@@ -263,10 +285,20 @@ class ServoController:
             self.last_track_cmd = cmd
             if error_est != 0.0:
                 self.search_dir = math.copysign(1.0, error_est)
+            if cfg.enable_forward:
+                error_y_est = max(-1.0, min(1.0, self.filter_y.predict(now)))
+                # Target above center (error_y < 0) -> fly forward. Sign assumes
+                # a forward-facing camera; flip if the mount geometry differs.
+                fwd = -cfg.kp_fwd * error_y_est
+                if abs(error_y_est) < cfg.fwd_deadband:
+                    fwd = 0.0
+                fwd = max(-cfg.max_fwd_m_s, min(cfg.max_fwd_m_s, fwd))
+                self.last_fwd_cmd = fwd
         elif new_state is ServoState.COASTING:
             # Ignore the (stale) camera, hold the last command: the target
             # most likely is where we were already turning toward.
             cmd = self.last_track_cmd
+            fwd = self.last_fwd_cmd
         elif new_state is ServoState.SEARCHING:
             # P-controller output is discarded (it's based on stale data);
             # instead rotate slowly toward the side we last saw the target.
@@ -275,7 +307,8 @@ class ServoController:
             cmd = 0.0
             hover = True
 
-        return ServoOutput(new_state, cmd, hover, error_est, age)
+        return ServoOutput(new_state, cmd, hover, error_est, age,
+                           fwd_m_s=fwd, error_y_est=error_y_est)
 
     def _log_transition(self, new_state: ServoState, age: float) -> None:
         if new_state is self.state:
@@ -420,13 +453,18 @@ class MavlinkSink:
                 self._drop("no heartbeat")
                 return False
 
+            # With a forward command, use the body frame so vx is "forward"
+            # relative to the nose; otherwise LOCAL_NED with zero velocity
+            # means "hold position" (also the FAILSAFE hover).
+            frame = (self.mav.MAV_FRAME_BODY_NED if out.fwd_m_s
+                     else self.mav.MAV_FRAME_LOCAL_NED)
             conn.mav.set_position_target_local_ned_send(
                 int((time.monotonic() - self._t0) * 1000) & 0xFFFFFFFF,  # time_boot_ms
                 conn.target_system, conn.target_component,
-                self.mav.MAV_FRAME_LOCAL_NED,
+                frame,
                 self.type_mask,
                 0, 0, 0,            # position (ignored)
-                0, 0, 0,            # velocity: zero -> hold position (also the FAILSAFE hover)
+                out.fwd_m_s, 0, 0,  # vx = body-forward (0 -> hold), vy = vz = 0
                 0, 0, 0,            # acceleration (ignored)
                 0,                  # yaw (ignored)
                 math.radians(out.yaw_rate_deg_s),  # yaw_rate [rad/s], + = clockwise (NED)
@@ -441,6 +479,65 @@ class MavlinkSink:
             conn, self._conn = self._conn, None
         if conn is not None:
             conn.close()
+
+
+class MspSink:
+    """Betaflight companion link: inject RC channels over MSP (MSP_SET_RAW_RC).
+
+    Betaflight does NOT accept MAVLink position/velocity targets — its MAVLink
+    is telemetry-only. This is the steering path for Betaflight, using MSP RX
+    mode or MSP Override RC (Betaflight >= 4.3). Verify the Configurator/CLI
+    settings for your firmware before flight; the radio stays the authoritative
+    safety override (AUX channels pass through untouched).
+
+    Maps ServoOutput -> roll/pitch/throttle/yaw PWM. Configure Betaflight's
+    MSP-override failsafe so the craft reverts to radio control if this stream
+    stops.
+    """
+
+    MSP_SET_RAW_RC = 200
+
+    def __init__(self, port: str, baud: int, cfg: ServoConfig):
+        import serial  # pyserial
+
+        self.cfg = cfg
+        self.ser = serial.Serial(port, baud, timeout=0)
+
+    def _frame(self, cmd: int, payload: bytes) -> bytes:
+        size = len(payload)
+        checksum = size ^ cmd
+        for b in payload:
+            checksum ^= b
+        return b"$M<" + bytes([size, cmd]) + payload + bytes([checksum])
+
+    def _pwm(self, frac: float) -> int:
+        v = self.cfg.msp_pwm_mid + int(frac * self.cfg.msp_pwm_span)
+        return max(1000, min(2000, v))
+
+    def send(self, out: ServoOutput) -> bool:
+        try:
+            yaw = self._pwm(out.yaw_rate_deg_s / self.cfg.max_yaw_rate_deg_s)
+            # +forward = nose down = pitch below mid.
+            pitch = (self._pwm(-out.fwd_m_s / self.cfg.max_fwd_m_s)
+                     if self.cfg.max_fwd_m_s else self.cfg.msp_pwm_mid)
+            channels = [
+                self.cfg.msp_pwm_mid,        # roll: level
+                pitch,                       # pitch
+                self.cfg.msp_throttle_pwm,   # throttle: fixed bench value
+                yaw,                         # yaw
+                1000, 1500, 1500, 1500,      # AUX passthrough (radio keeps authority)
+            ]
+            self.ser.write(self._frame(self.MSP_SET_RAW_RC, struct.pack("<8H", *channels)))
+            return True
+        except Exception as e:  # noqa: BLE001 -- serial unplugged: never kill the loop
+            log.warning("MSP send failed (%s); command dropped", e)
+            return False
+
+    def close(self) -> None:
+        try:
+            self.ser.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -459,12 +556,16 @@ class ControlThread(threading.Thread):
     """
 
     def __init__(self, controller: ServoController, shared: SharedDetection,
-                 sink: CommandSink, stop_event: threading.Event):
+                 sink: CommandSink, stop_event: threading.Event,
+                 telemetry=None, vision=None, override=None):
         super().__init__(name="ControlThread", daemon=True)
         self.controller = controller
         self.shared = shared
         self.sink = sink
         self.stop_event = stop_event
+        self.telemetry = telemetry      # optional TelemetrySlot for the dashboard
+        self.vision = vision            # optional VisionThread (for FPS readout)
+        self.override = override        # optional Override kill switch
         self.period = 1.0 / controller.cfg.ctrl_hz
         self.iterations = 0
         self.overruns = 0
@@ -487,12 +588,23 @@ class ControlThread(threading.Thread):
                 if len(self.lateness) < 100_000:
                     self.lateness.append(now - next_t)
 
-                out = self.controller.step(now, self.shared.get())
+                engaged = self.override is not None and self.override.engaged
+                if engaged:
+                    out = ServoOutput(ServoState.FAILSAFE, 0.0, True, None, math.inf)
+                else:
+                    out = self.controller.step(now, self.shared.get())
                 self.last_output = out
+                link_ok = False
                 try:
-                    self.sink.send(out)
+                    link_ok = bool(self.sink.send(out))
                 except Exception:  # noqa: BLE001 -- sinks shouldn't raise, but never die here
                     log.exception("command sink raised; continuing")
+                if self.telemetry is not None:
+                    self.telemetry.update(Telemetry(
+                        t=now, state=out.state.value, yaw_rate_deg_s=out.yaw_rate_deg_s,
+                        fwd_m_s=out.fwd_m_s, error_x=out.error_est, error_y=out.error_y_est,
+                        age=out.age, vision_fps=(self.vision.fps if self.vision else 0.0),
+                        ctrl_hz=self.achieved_hz, link_ok=link_ok, override=engaged))
                 self.iterations += 1
 
                 next_t += self.period
@@ -517,7 +629,10 @@ class ControlThread(threading.Thread):
 # Entry point
 # ---------------------------------------------------------------------------
 def main() -> int:
-    from vision_tracker import ObjectDetector, VisionThread, parse_source
+    from telemetry import Override, TelemetrySlot
+    from vision_tracker import (DummyDetector, HailoDetector, ObjectDetector,
+                                VisionThread, dummy_source, parse_source,
+                                picamera2_source)
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", default="0", help="webcam index, video file, or stream URL")
@@ -527,21 +642,58 @@ def main() -> int:
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--hfov", type=float, default=80.0)
     ap.add_argument("--kp", type=float, default=1.5, help="yaw-rate gain [1/s]")
-    ap.add_argument("--mavlink", default=None, help="e.g. udpin:0.0.0.0:14550 or /dev/ttyAMA0 (omit for dry run)")
+    ap.add_argument("--mavlink", default=None, help="ArduPilot/PX4 only, e.g. udpin:0.0.0.0:14550 or /dev/ttyAMA0")
+    ap.add_argument("--msp", default=None, help="Betaflight MSP serial port, e.g. /dev/ttyAMA0 (omit for dry run)")
     ap.add_argument("--baud", type=int, default=921600)
+    ap.add_argument("--enable-forward", action="store_true", help="add the forward (pitch) channel (2-D servoing)")
+    ap.add_argument("--throttle", type=int, default=1500, help="MSP throttle PWM (bench default; tune before flight)")
+    ap.add_argument("--dummy", action="store_true", help="hardware-free bench: synthetic target, no camera/YOLO")
+    ap.add_argument("--picamera", action="store_true", help="use the Pi CSI camera (picamera2) instead of OpenCV")
+    ap.add_argument("--hailo", default=None, help="compiled YOLO .hef for the Hailo-8L (implies --picamera)")
+    ap.add_argument("--dashboard", action="store_true", help="serve the ground-control dashboard")
+    ap.add_argument("--dashboard-port", type=int, default=8080)
     ap.add_argument("--duration", type=float, default=0.0, help="stop after N seconds (0 = until Ctrl+C)")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 
-    cfg = ServoConfig(hfov_deg=args.hfov, kp=args.kp)
+    cfg = ServoConfig(hfov_deg=args.hfov, kp=args.kp, enable_forward=args.enable_forward,
+                      msp_throttle_pwm=args.throttle)
     shared = SharedDetection()
     stop = threading.Event()
-    sink: CommandSink = MavlinkSink(args.mavlink, args.baud) if args.mavlink else ConsoleSink()
 
-    detector = ObjectDetector(args.model, args.classes, args.conf, args.imgsz)
-    vision = VisionThread(parse_source(args.source), detector, shared, stop, hfov_deg=args.hfov)
-    control = ControlThread(ServoController(cfg, time.monotonic()), shared, sink, stop)
+    if args.msp:
+        sink: CommandSink = MspSink(args.msp, args.baud, cfg)
+    elif args.mavlink:
+        sink = MavlinkSink(args.mavlink, args.baud)
+    else:
+        sink = ConsoleSink()
+
+    frame_provider = None
+    if args.dummy:
+        detector = DummyDetector()
+        frame_provider = dummy_source(stop_event=stop)
+    elif args.hailo:
+        detector = HailoDetector(args.hailo, args.classes, args.conf)
+        frame_provider = picamera2_source(stop_event=stop)
+    else:
+        detector = ObjectDetector(args.model, args.classes, args.conf, args.imgsz)
+        if args.picamera:
+            frame_provider = picamera2_source(stop_event=stop)
+
+    vision = VisionThread(parse_source(args.source), detector, shared, stop,
+                          hfov_deg=args.hfov, frame_provider=frame_provider)
+
+    telemetry = TelemetrySlot() if args.dashboard else None
+    override = Override() if args.dashboard else None
+    server = None
+    if args.dashboard:
+        from dashboard import start_dashboard
+        server = start_dashboard(telemetry, vision, override, args.dashboard_port)
+        log.info("dashboard: http://localhost:%d", args.dashboard_port)
+
+    control = ControlThread(ServoController(cfg, time.monotonic()), shared, sink, stop,
+                            telemetry=telemetry, vision=vision, override=override)
 
     vision.start()
     control.start()
@@ -555,6 +707,8 @@ def main() -> int:
         stop.set()
         control.join(timeout=1.0)
         vision.join(timeout=2.0)
+        if server is not None:
+            server.shutdown()
         sink.close()
         late_ms = sorted(1000 * x for x in control.lateness) or [0.0]
         log.info("control loop: %.2f Hz achieved, %d overruns, lateness p50 %.1f / p99 %.1f / max %.1f ms; "

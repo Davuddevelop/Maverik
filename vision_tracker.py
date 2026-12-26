@@ -166,6 +166,75 @@ def select_target(detections: list[Detection]) -> Detection | None:
 
 
 # ---------------------------------------------------------------------------
+# Alternative detector / frame backends (Pi hardware + hardware-free bench)
+# ---------------------------------------------------------------------------
+class DummyDetector:
+    """Synthetic moving target with periodic dropouts, for bench tests.
+
+    Implements the same detect(frame) -> list[Detection] interface as
+    ObjectDetector, so it drops into VisionThread with no camera and no torch.
+    """
+
+    def __init__(self, w: int = 640, h: int = 480,
+                 dropout_period: float = 4.0, dropout_len: float = 1.0):
+        self.w, self.h = w, h
+        self.dropout_period, self.dropout_len = dropout_period, dropout_len
+        self._t0 = time.monotonic()
+
+    def detect(self, frame_bgr) -> list[Detection]:
+        t = time.monotonic() - self._t0
+        if (t % self.dropout_period) >= (self.dropout_period - self.dropout_len):
+            return []  # simulate occlusion / motion blur
+        cx = self.w / 2 + 0.35 * self.w * math.sin(0.7 * t)
+        cy = self.h / 2 + 0.20 * self.h * math.sin(1.1 * t)
+        box = np.array([cx - 40, cy - 40, cx + 40, cy + 40], dtype=float)
+        return [Detection(class_name="dummy", confidence=0.99, box_xyxy=box)]
+
+
+class HailoDetector:
+    """Hailo-8L inference backend (Raspberry Pi AI HAT+).
+
+    Same detect(frame) -> list[Detection] interface as ObjectDetector. Wire up
+    on the Pi with the hailo-all apt package (hailo_platform / HailoRT) and a
+    compiled YOLO .hef, or the picamera2 + TAPPAS / DeGirum examples. detect()
+    must return boxes in pixels of the frame passed in.
+    """
+
+    def __init__(self, hef_path: str, class_names: list[str], conf: float = 0.35):
+        self.hef_path, self.class_names, self.conf = hef_path, class_names, conf
+        raise NotImplementedError(
+            "Plug in the HailoRT inference pipeline here (see docstring)."
+        )
+
+    def detect(self, frame_bgr) -> list[Detection]:
+        raise NotImplementedError
+
+
+def dummy_source(w: int = 640, h: int = 480, fps: float = 30.0, stop_event=None):
+    """Yield blank frames at ~fps for hardware-free bench runs."""
+    period = 1.0 / fps
+    while stop_event is None or not stop_event.is_set():
+        start = time.monotonic()
+        yield np.zeros((h, w, 3), dtype=np.uint8)
+        time.sleep(max(0.0, period - (time.monotonic() - start)))
+
+
+def picamera2_source(w: int = 640, h: int = 480, stop_event=None):
+    """Yield frames from the Pi CSI camera via picamera2 (system apt package)."""
+    from picamera2 import Picamera2
+
+    picam = Picamera2()
+    picam.configure(picam.create_video_configuration(
+        main={"size": (w, h), "format": "RGB888"}))
+    picam.start()
+    try:
+        while stop_event is None or not stop_event.is_set():
+            yield picam.capture_array()
+    finally:
+        picam.stop()
+
+
+# ---------------------------------------------------------------------------
 # Threaded vision (producer side of visual_servo.py)
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
@@ -183,6 +252,7 @@ class VisionMeasurement:
     error_x: float      # (cx - W/2) / (W/2), in [-1, 1]; + = target right of center
     confidence: float
     class_name: str
+    error_y: float = 0.0  # (cy - H/2) / (H/2), in [-1, 1]; + = target below center
 
 
 class SharedDetection:
@@ -216,18 +286,51 @@ class VisionThread(threading.Thread):
     falls through SEARCHING -> FAILSAFE without any special handling.
     """
 
-    def __init__(self, source, detector: ObjectDetector, shared: SharedDetection,
-                 stop_event: threading.Event, hfov_deg: float = 80.0):
+    def __init__(self, source, detector, shared: SharedDetection,
+                 stop_event: threading.Event, hfov_deg: float = 80.0,
+                 frame_provider=None):
         super().__init__(name="VisionThread", daemon=True)
         self.source = source
         self.detector = detector
         self.shared = shared
         self.stop_event = stop_event
         self.hfov_deg = hfov_deg
+        # Optional iterable of frames (e.g. picamera2 or a synthetic bench
+        # source). When given, it replaces the OpenCV VideoCapture path so the
+        # same thread works on the Pi CSI camera or without any camera at all.
+        self.frame_provider = frame_provider
         self.fps = 0.0
         self.log = logging.getLogger("vision")
+        # Latest frame + annotation, published for the dashboard video feed.
+        self.last_frame = None
+        self.last_target: Detection | None = None
+        self.last_off: TargetOffset | None = None
+
+    def _process(self, frame, t_capture: float) -> None:
+        target = select_target(self.detector.detect(frame))
+        off = None
+        if target is not None:
+            h, w = frame.shape[:2]
+            off = compute_offset(target.box_xyxy, w, h, self.hfov_deg)
+            self.shared.update(VisionMeasurement(
+                t_capture, off.nx, target.confidence, target.class_name, error_y=off.ny))
+        self.last_frame, self.last_target, self.last_off = frame, target, off
+
+    def _tick_fps(self, t_prev: float) -> float:
+        t_now = time.monotonic()
+        self.fps = 0.9 * self.fps + 0.1 / max(t_now - t_prev, 1e-6)
+        return t_now
 
     def run(self) -> None:
+        if self.frame_provider is not None:
+            t_prev = time.monotonic()
+            for frame in self.frame_provider:
+                if self.stop_event.is_set():
+                    break
+                self._process(frame, time.monotonic())
+                t_prev = self._tick_fps(t_prev)
+            return
+
         import cv2
 
         cap = cv2.VideoCapture(self.source)
@@ -251,17 +354,8 @@ class VisionThread(threading.Thread):
                 if not ok:
                     self.log.warning("video source ended or disconnected")
                     break
-
-                target = select_target(self.detector.detect(frame))
-                if target is not None:
-                    h, w = frame.shape[:2]
-                    off = compute_offset(target.box_xyxy, w, h, self.hfov_deg)
-                    # off.nx is exactly (target_center_x - frame_center_x) / (frame_width / 2)
-                    self.shared.update(VisionMeasurement(t_capture, off.nx, target.confidence, target.class_name))
-
-                t_now = time.monotonic()
-                self.fps = 0.9 * self.fps + 0.1 / max(t_now - t_prev, 1e-6)
-                t_prev = t_now
+                self._process(frame, t_capture)
+                t_prev = self._tick_fps(t_prev)
         finally:
             cap.release()
 

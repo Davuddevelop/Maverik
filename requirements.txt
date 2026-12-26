@@ -8,6 +8,8 @@ tensorboard>=2.15
 # Vision
 ultralytics>=8.3
 opencv-python>=4.9
+# Companion -> flight controller links
+pymavlink>=2.4   # MavlinkSink (ArduPilot/PX4)
+pyserial>=3.5    # MspSink (Betaflight MSP)
 # Tests
 pytest>=8.0
-pymavlink>=2.4

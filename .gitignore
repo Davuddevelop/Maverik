@@ -5,3 +5,5 @@ runs/
 .venv/
 # model weights (downloaded on first run)
 *.pt
+# Qwen desktop session files
+.qwen/
